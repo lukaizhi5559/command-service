@@ -195,7 +195,14 @@ function mergeVariant(key, stepIdx, variant) {
 // CONSISTENT ordering for same-shaped prompts, not be perfect.
 function extractEntities(prompt) {
   const ents = [];
-  const push = (s) => { s = String(s || '').replace(/[.,;:!?]+$/, '').trim(); if (s && s.length > 1 && !ents.includes(s)) ents.push(s); };
+  // A path is payload, never an entity — "type /Users/…/resume.docx" must not
+  // produce a `type` step whose text IS the path (observed: file path landed
+  // in a First Name field).
+  const { isFilePath } = require('../../../../shared/instruction-text.cjs');
+  const push = (s) => {
+    s = String(s || '').replace(/[.,;:!?]+$/, '').trim();
+    if (s && s.length > 1 && !ents.includes(s) && !isFilePath(s)) ents.push(s);
+  };
   // 1. quoted spans — most explicit
   for (const m of String(prompt || '').matchAll(/["'`]([^"'`]{1,60})["'`]/g)) push(m[1]);
   // 2. called/named/titled values — the span stops at prepositions so

@@ -49,6 +49,14 @@ async function keyboardAgent(args = {}) {
   const { text, key, mods = [], sessionId } = args;
   if (text == null && !key) return { ok: false, error: 'keyboard.agent: need text or key', sessionId };
 
+  // Unresolved-template guard — text that is ENTIRELY {{tokens}} is a
+  // placeholder the planner/model never filled (observed: {{email}}/
+  // {{resume_path}} typed into a live form). Refuse; mixed prose stays.
+  if (text != null && /^\s*(?:\{\{[^{}]{1,80}\}\}\s*)+$/.test(String(text))) {
+    const tok = String(text).match(/\{\{[^{}]{1,80}\}\}/)[0];
+    return { ok: false, error: `unresolved template token ${tok} — refusing to type placeholder`, sessionId };
+  }
+
   const cmd = key
     ? { cmd: 'key', key, mods }
     : { cmd: 'type', text: String(text) };

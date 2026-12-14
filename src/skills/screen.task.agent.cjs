@@ -189,19 +189,44 @@ async function runSetup(spec, args) {
         + `  end repeat\n`
         + `  return out\n`
         + `end tell`;
-      let out = await shOut('osascript', ['-e', enumScript]);
-      if (out == null) {
-        // Browser may not be running — bring it up and retry once.
-        await sh('open', ['-a', app]).catch(() => null);
-        await sleep(900);
-        out = await shOut('osascript', ['-e', enumScript]);
+      const shOutE = (a) => new Promise(r =>
+        execFile('osascript', a, { timeout: 5000 }, (e, o, se) => r({ out: e ? null : String(o || ''), err: e ? String(se || e.message || e) : null })));
+      // Active-tab first — a prior plan step's `open <createUrl>` (doc.new)
+      // leaves the fresh doc as the frontmost tab; the enumeration's first
+      // marker match in window order can be a STALE doc. The active tab
+      // wins when its URL matches (observed: doc.new opened, then an old
+      // doc got focused and filled).
+      let hit = null;
+      const r0 = await shOutE(['-e', isSafari
+        ? `tell application "${app}" to get URL of current tab of front window`
+        : `tell application "${app}" to get URL of active tab of front window`]);
+      if (r0.out && String(r0.out).includes(match)) hit = 'active';
+      if (!hit) {
+        let r1 = await shOutE(['-e', enumScript]);
+        let out = r1.out;
+        if (out == null) {
+          // Browser may not be running — bring it up and retry once.
+          await sh('open', ['-a', app]).catch(() => null);
+          await sleep(900);
+          r1 = await shOutE(['-e', enumScript]);
+          out = r1.out;
+        }
+        if (r1.err) {
+          // Enumeration error (usually Automation permission for the browser)
+          // is why "my open X" claims silently open a fresh doc — say so.
+          logger.warn(`[screen.task] tab enumeration failed: ${r1.err.split('\n')[0].slice(0, 160)}`);
+          await progress(args, `tab list unavailable (${/not authorized|1743|automation/i.test(r1.err) ? 'Automation permission' : 'error'}) — ${s.focusTab.fallbackUrl ? 'opening fallback' : 'continuing on frontmost'}`);
+        }
+        hit = String(out || '').split('\n')
+          .map(l => l.trim())
+          .filter(l => l && l.includes(match))
+          .map(l => l.split(','))
+          .filter(parts => parts.length >= 2)[0] || null;
       }
-      const hit = String(out || '').split('\n')
-        .map(l => l.trim())
-        .filter(l => l && l.includes(match))
-        .map(l => l.split(','))
-        .filter(parts => parts.length >= 2)[0];
-      if (hit) {
+      if (hit === 'active') {
+        await progress(args, `active tab matches "${match}" — keeping it frontmost`);
+        args._tabMatch = match;
+      } else if (hit) {
         const [w, t] = hit;
         const activate = isSafari
           ? `tell application "${app}" to set current tab of window ${w} to tab ${t} of window ${w}`
@@ -365,8 +390,24 @@ function _sanitizeMapSteps(raw, entities) {
 // or leftover system tags poison the tutorial search with path junk and
 // entity text (observed: map-tree queried a /var/… path + all 4 song names).
 function _originalAsk(prompt) {
-  const cut = String(prompt || '').split(/\n\s*Extracted from attached image/i)[0];
-  return typeof _stripSystemTags === 'function' ? _stripSystemTags(cut) : cut.trim();
+  // Cut ALL data tails, not just image blocks — the materialize emit's
+  // "— use extracted data:" tail carried a file path + resume body into
+  // tutorial queries (observed: map-tree researched resume prose → YouTube
+  // hijack). instructionText is the canonical channel split.
+  const { instructionText } = require('../../../../shared/instruction-text.cjs');
+  const cut = instructionText(prompt);
+  return typeof _stripSystemTags === 'function' ? _stripSystemTags(cut) : cut;
+}
+
+// Goals the map-tree can't teach: one-off form fills and live-page work —
+// a tutorial learned elsewhere describes a DIFFERENT page and hijacks the
+// session (observed: YouTube opened mid-form-fill; its bogus steps typed a
+// file path into the First Name field). Instruction channel only.
+const _FORM_GOAL_RE = /\b(?:fill|complete|populate|enter|type|submit)[\s\S]{0,80}?\b(?:form|application|fields?|survey|questionnaire)\b|\b(?:application|signup|registration|job|order|checkout|loan)\s+form\b|\b(?:on|into|in)\s+(?:this|the\s+current|the)\s+(?:page|form|application)\b|\bfile[\s-]?upload\b|\bchoose\s+file\b/i;
+
+function _formOrLivePageGoal(goal) {
+  const { instructionText } = require('../../../../shared/instruction-text.cjs');
+  return _FORM_GOAL_RE.test(instructionText(goal));
 }
 
 async function researchUimap(prompt, args) {
@@ -398,6 +439,10 @@ async function researchUimap(prompt, args) {
     if (destM) q = q.replace(new RegExp(`\\b${destM[1].toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'g'), ' ');
     q = q.replace(/\b(please|can you|could you|would you|to|into|my|your|our|the|a|an|this|that|on|in)\b/g, ' ')
       .replace(/\s+/g, ' ').trim();
+    // Payload tokens that survived: absolute paths are never tutorial vocab —
+    // "locate the file element corresponding to /Users/…/resume.docx" queried
+    // the path into YouTube once.
+    q = require('../../../../shared/instruction-text.cjs').stripFilePaths(q);
     q = appM ? `${q} in ${appM[1]}` : q;
     // Learning stage is user-visible from map-miss time — the user should see
     // the one-time research cost up front, not mid-pipeline.
@@ -477,6 +522,164 @@ ${source.slice(0, 3000)}`, { json: true, timeoutMs: 20000 }),
     : 'map-tree: unavailable — walking unguided');
   _uiMapCache.set(key, map);
   return map;
+}
+
+// ── AX form fill ────────────────────────────────────────────────────────────
+// One-off web forms are DATA tasks, not tutorials: td-ax publishes the real
+// DOM under --enhance (role, label, AXValue, geometry — no extension, no OCR
+// guessing), CGEvent writes each field, and an AXValue readback verifies the
+// write. File inputs go through the standard macOS picker (click "Choose
+// File" → Cmd+Shift+G → type the path → Open). Returns null when the AX
+// substrate yields nothing so the caller falls back to the existing walk.
+const _AX_FILL_ROLES = new Set(['field', 'checkbox', 'radio', 'select']);
+const _AX_FILE_BTN_RE = /choose file|browse|upload|attach/i;
+
+// ThinkDrop's own window — a null/self target dumps OUR chrome (~15 els, no
+// fields) and the lane silently bails. Observed: 0-setup runs leave
+// args._frontApp unset, td-ax read the still-frontmost ThinkDrop window, and
+// the task fell to the probing walk that typed a file path into First Name.
+const _SELF_APP_RE = /^(electron|thinkdrop)/i;
+
+function _isSelfApp(name) {
+  if (!name) return false;
+  if (_SELF_APP_RE.test(String(name))) return true;
+  const b = _bundleFor(name);
+  return /electron|thinkdrop/i.test(String(b || ''));
+}
+
+async function _axFormFill(goal, args, sessionId, frontAppHint) {
+  const sa = require('./screen.act.agent.cjs');
+  if (typeof sa._axObserve !== 'function') return null;
+  const { instructionText, dataTail } = require('../../../../shared/instruction-text.cjs');
+  const { ask } = require('../skill-helpers/skill-llm.cjs');
+  const { mouseAgent } = require('./mouse.agent.cjs');
+  const { keyboardAgent } = require('./keyboard.agent.cjs');
+
+  // Resolve the REAL target app — the page holding the form. Order: an
+  // explicit destination, the bound browser, the live frontmost app, then a
+  // focused browser fallback. A null/self target would dump our own window.
+  let app = _isSelfApp(frontAppHint) ? null : (frontAppHint || null);
+  if (!app) app = args._browserName || null;
+  if (!app || _isSelfApp(app)) {
+    const live = await frontApp().catch(() => null);
+    if (live && !_isSelfApp(live)) app = live;
+  }
+  if (!app || _isSelfApp(app)) app = 'Google Chrome';
+  await ensureFrontmost(app, args).catch(() => {});
+  args._frontApp = app;
+
+  const ctx = { app, _domain: 'url' };
+  const pickFields = els => ({
+    fields: els.filter(e => _AX_FILL_ROLES.has(e._role) && e.center),
+    fileBtns: els.filter(e => e._role === 'button' && _AX_FILE_BTN_RE.test(String(e.label || ''))),
+  });
+  const dump = async () => pickFields((await sa._axObserve(ctx, app).catch(() => null))?.elements || []);
+
+  let { fields, fileBtns } = await dump();
+  if (fields.length < 2 && !(args.filePath && fileBtns.length)) {
+    // Chrome publishes web AX lazily — the first post-focus walk can return
+    // a stub tree. One re-observe before giving the walk a shot.
+    await new Promise(r => setTimeout(r, 800));
+    ({ fields, fileBtns } = await dump());
+  }
+  if (fields.length < 2 && !(args.filePath && fileBtns.length)) {
+    const why = `AX lane skip — app=${app} fields=${fields.length} fileBtns=${fileBtns.length}`;
+    logger.info(`[screen.task] ${why}`);
+    await progress(args, why);
+    return null;
+  }
+  await progress(args, `AX form lane — ${fields.length} field(s)${fileBtns.length ? ' + file input' : ''}`);
+
+  // One LLM call maps fields → values. DATA is model-facing context only —
+  // it never reaches a structural matcher (the channel split is upstream).
+  const spec = fields.map((e, i) => ({ i, kind: e._role, label: String(e.label || '').slice(0, 80), current: String(e.value || '').slice(0, 40) }));
+  let mapping = null;
+  if (fields.length) {
+    try {
+      const raw = await ask(
+        'You map web form fields to the provided user data. Return ONLY a JSON array, no prose.\n' +
+        'Each item: {"i": <field index>, "action": "type"|"check"|"select"|"skip", "value": "<text>"}\n' +
+        '- type: text/textarea/combobox fields — value is the text to enter.\n' +
+        '- check: checkboxes/radios — "true" only when the option clearly matches the data, else "false".\n' +
+        '- select: dropdowns — value is the option text to pick (choose the closest match).\n' +
+        '- skip: unknown fields, captcha, submit buttons, and anything the data cannot answer.\n' +
+        'Use ONLY the provided data — never invent a value.\n\n' +
+        `GOAL: ${instructionText(goal).slice(0, 500)}\n\nDATA:\n${String(dataTail(goal) || '(none)').slice(0, 6000)}\n\nFIELDS:\n${JSON.stringify(spec)}\n\nJSON:`,
+        { json: true, timeoutMs: 25000 });
+      mapping = typeof raw === 'string' ? JSON.parse(raw.replace(/^```(?:json)?|```$/g, '').trim()) : raw;
+      if (!Array.isArray(mapping)) mapping = null;
+    } catch (e) { logger.warn(`[screen.task] ax form map failed: ${e.message}`); }
+  }
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const click = async e => {
+    await mouseAgent({ action: 'click', x: e.center[0], y: e.center[1], sessionId }).catch(() => null);
+    await sleep(220);
+  };
+  const filled = [], skipped = [], failed = [];
+
+  for (const m of (mapping || [])) {
+    if (_aborted()) return { ok: false, cancelled: true };
+    const el = fields[m?.i];
+    if (!el || !el.center || m.action === 'skip') { if (el) skipped.push(el.label || el.id); continue; }
+    try {
+      if (m.action === 'type' && m.value) {
+        await click(el);
+        await keyboardAgent({ key: 'a', mods: ['cmd'], sessionId });
+        await keyboardAgent({ text: String(m.value), sessionId });
+        filled.push(el.label || el.id);
+      } else if (m.action === 'check') {
+        const want = String(m.value).toLowerCase() === 'true';
+        const cur = el.value === '1' || el.value === 1 || el.state?.selected;
+        if (want !== cur) await click(el);
+        filled.push(el.label || el.id);
+      } else if (m.action === 'select' && m.value) {
+        await click(el);                                   // open the popup
+        await sleep(450);
+        const obs2 = await sa._axObserve(ctx, app).catch(() => null);
+        const item = (obs2?.elements || []).find(e =>
+          /menuitem|option|listitem|radiobutton/i.test(e.tag || '') &&
+          String(e.label || '').toLowerCase().includes(String(m.value).toLowerCase()));
+        if (item?.center) {
+          await mouseAgent({ action: 'click', x: item.center[0], y: item.center[1], sessionId }).catch(() => null);
+          filled.push(el.label || el.id);
+        } else { await keyboardAgent({ key: 'escape', sessionId }); skipped.push(el.label || el.id); }
+        await sleep(250);
+      }
+    } catch (e) { failed.push(el.label || el.id); }
+  }
+
+  // File upload — the macOS picker is a real system dialog: Cmd+Shift+G
+  // opens "Go to folder", the pasted path lands, Return picks the file,
+  // Return confirms Open.
+  let uploaded = false;
+  if (args.filePath && fileBtns.length && !_aborted()) {
+    await progress(args, `uploading ${require('path').basename(String(args.filePath))}…`);
+    await click(fileBtns[0]);
+    await sleep(900);
+    await keyboardAgent({ key: 'g', mods: ['cmd', 'shift'], sessionId });
+    await sleep(500);
+    await keyboardAgent({ text: String(args.filePath), sessionId });
+    await keyboardAgent({ key: 'return', sessionId });
+    await sleep(500);
+    await keyboardAgent({ key: 'return', sessionId });
+    await sleep(700);
+    uploaded = true;
+  }
+
+  // Readback verify — AXValue is ground truth. Match re-dumped elements by
+  // role+label (ids can shift between walks).
+  const obs3 = await sa._axObserve(ctx, app).catch(() => null);
+  const after = obs3?.elements || [];
+  const unfilled = (mapping || []).filter(m => m.action === 'type' && m.value).filter(m => {
+    const el = fields[m.i];
+    const now = after.find(a => a._role === el?._role && String(a.label || '') === String(el?.label || ''));
+    return !(now && String(now.value || '').includes(String(m.value).slice(0, 12)));
+  }).map(m => fields[m.i]?.label || `field ${m.i}`);
+
+  const complete = !unfilled.length && !failed.length;
+  await progress(args, `AX form fill — ${filled.length} filled${unfilled.length ? `, ${unfilled.length} unverified` : ''}${uploaded ? ', file attached' : ''}`);
+  return { filled, skipped, failed, unfilled, uploaded, complete };
 }
 
 async function screenTaskAgent(args = {}) {
@@ -598,7 +801,11 @@ async function _gridValues(args, headers, rows) {
       new Promise(r => setTimeout(() => r(null), 8000)),
     ]);
     const lines = String(out || '').trim().split('\n').map(l => l.trim()).filter(l => l.split('\t').length === headers.length).slice(0, rows);
-    if (lines.length) return lines.join('\n');
+    if (lines.length) {
+      logger.info(`[screen.task] gridValues: ${lines.length} rows × ${headers.length} cols — ${lines.map(l => l.split('\t').join('|')).join(' ; ').slice(0, 140)}`);
+      return lines.join('\n');
+    }
+    logger.warn(`[screen.task] gridValues: model output unusable (${String(out || '').length} chars) — numeric fallback`);
   } catch (_) {}
   return Array.from({ length: rows }, (_, i) => headers.map(() => String(i + 1)).join('\t')).join('\n');
 }
@@ -612,7 +819,14 @@ async function buildTaskPlan(args = {}) {
   const _entityItems = _mat.items;
   if (_aborted()) return { aborted: true, goal, plan: null, entityItems: _entityItems };
   const plan = args.plan && args.plan.steps ? args.plan
-    : deriveSteps(goal, { service: args.service });
+    : deriveSteps(goal, {
+        service: args.service,
+        // Create/fill intent — emitted recipes hand content via args.text/
+        // args.title; deriveSteps then focuses a live doc tab instead of
+        // opening the service-home doc-picker.
+        create: !!(args.text || args.title
+          || (args.plan?.steps || []).some(st => st.action === 'paste' || st.action === 'type')),
+      });
   // Grid recipe — a tsv step carries {headers, rows, value}; literal values
   // fill directly, otherwise one bounded model call produces plausible
   // values matching the headers (user opted into LLM values).
@@ -720,6 +934,29 @@ async function _screenTaskAgent(args = {}) {
   // args._frontApp after runSetup opens them.
   const destName = plan.destination || plan.dest?.app || null;
   const destApp = (destName && !/[.\/]/.test(destName) ? destName : null) || args._frontApp || null;
+
+  // AX form-fill lane — form/live-page goals are DATA tasks: dump the real
+  // field tree, map extracted data → fields, CGEvent write + AXValue verify.
+  // Runs before the walk; a null/partial result still falls through so the
+  // auto-loop can cover leftovers.
+  if (_formOrLivePageGoal(goal) && !_aborted()) {
+    try {
+      const _axr = await _axFormFill(goal, args, sessionId, destApp || args._frontApp);
+      if (_axr?.cancelled) return { ok: false, error: 'cancelled', cancelled: true, sessionId };
+      if (_axr?.complete) {
+        return {
+          ok: true, sessionId, axFormFill: true,
+          filled: _axr.filled, uploaded: _axr.uploaded,
+          stdout: `Form filled via AX lane: ${_axr.filled.length} field(s)${_axr.uploaded ? ' + file attached' : ''}`,
+          output: `Form filled via AX lane: ${_axr.filled.length} field(s)${_axr.uploaded ? ' + file attached' : ''}`,
+        };
+      }
+      if (_axr && (_axr.filled.length || _axr.uploaded)) {
+        args._axPartialFill = _axr;   // leftovers → the walk below
+        await progress(args, 'AX lane partial — walk covers the rest');
+      }
+    } catch (e) { logger.warn(`[screen.task] axFormFill lane failed: ${e.message}`); }
+  }
   // Map-tree research — novel goals get a distilled UI vocabulary before the
   // walk starts. Runs while the destination opens. Skip it when the plan is
   // already fully deterministic (explicit args.plan, or every derived step
@@ -727,7 +964,12 @@ async function _screenTaskAgent(args = {}) {
   // a recipe burned ~25s and once followed a tutorial-video redirect that
   // hijacked the browser to a dead tracker.
   const _needsMap = !(plan.steps?.length
-    && (args.plan?.steps?.length || !plan.steps.some(s => s.action === 'auto')));
+    && (args.plan?.steps?.length || !plan.steps.some(s => s.action === 'auto')))
+    // A tutorial can't teach THIS page's form — for form/live-page fills the
+    // map-tree research is pure risk (observed: it drove the user's Chrome to
+    // an unrelated YouTube video and injected its steps, which typed a file
+    // path into First Name). The AX/DOM lane + auto-loop own these goals.
+    && !_formOrLivePageGoal(goal);
   const uiMap = (_aborted() || !_needsMap) ? null : await researchUimap(goal, args);
   if (_aborted()) return { ok: false, error: 'cancelled', cancelled: true, sessionId };
 
@@ -820,4 +1062,4 @@ async function _screenTaskAgent(args = {}) {
   };
 }
 
-module.exports = { screenTaskAgent, buildTaskPlan, _internals: { _materializeImageRefs, _stripSystemTags, _parseExtractedItems, _originalAsk, runSetup, ensureFrontmost, frontApp, frontWindow, focusApp, _bundleFor } };
+module.exports = { screenTaskAgent, buildTaskPlan, _internals: { _materializeImageRefs, _stripSystemTags, _parseExtractedItems, _originalAsk, _formOrLivePageGoal, _axFormFill, _isSelfApp, runSetup, ensureFrontmost, frontApp, frontWindow, focusApp, _bundleFor } };

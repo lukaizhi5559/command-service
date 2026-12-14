@@ -260,6 +260,13 @@ function deriveSteps(prompt, opts = {}) {
   const steps = [];
   const setup = [];
 
+  // Structural derivers read the instruction channel only — appended data
+  // tails ("— use extracted data:", "Extracted from attached …") carry
+  // payload vocabulary that otherwise parses as intent (observed: "vscode"
+  // inside an injected resume → destination=VS Code → focus war; resume
+  // sentences → residue clauses).
+  prompt = require('../../../../shared/instruction-text.cjs').instructionText(prompt);
+
   // Mask quoted/named entity values before destination resolution — a
   // playlist called "Grace Notes" must not route to Notes.app over 'spotify'.
   const destPrompt = prompt
@@ -309,6 +316,21 @@ function deriveSteps(prompt, opts = {}) {
     setup.length = 0;
     setup.push({ focusTab: { match: _openDocEntry.match, fallbackUrl: fb } }, { waitMs: 1200 });
     notes.push(`open-doc → focusTab "${_openDocEntry.match}"${fb ? ` fallback ${fb}` : ''}`);
+  } else if (opts.create) {
+    // Create/fill recipe — emitted plans open the service's create URL in a
+    // prior step; the doc already exists as a live tab. Opening the service
+    // home dumps the driver on a doc-picker while the doc sits open
+    // (observed: "research …write a doc in google docs" → emit's `open
+    // doc.new` created the doc, then screen.task opened docs.google.com
+    // and flailed on the dashboard). focusTab lands ON a real doc marker;
+    // no match → createUrl opens a fresh surface.
+    const _cfEntry = _openDocEntryFor(dest, opts.service);
+    if (_cfEntry?.match) {
+      const fb = _cfEntry.createUrl || _cfEntry.homeUrl || null;
+      setup.length = 0;
+      setup.push({ focusTab: { match: _cfEntry.match, fallbackUrl: fb } }, { waitMs: 1500 });
+      notes.push(`create/fill → focusTab "${_cfEntry.match}"${fb ? ` fallback ${fb}` : ''}`);
+    }
   }
 
   // ── Spreadsheet grid recipe — a TSV block pasted at the active cell fills
@@ -320,13 +342,16 @@ function deriveSteps(prompt, opts = {}) {
     || (opts.service && /sheets?|excel|numbers/i.test(String(opts.service)));
   const sheetSpec = _sheetSpec(prompt);
   if (sheetSpec && (_sheetDest || /\bsheet|spreadsheet|excel|grid\b/i.test(prompt))) {
-    // Grid anchor via the name box — JS in the tab sets #t-name-box to 'A1'
-    // and commits Enter; Sheets navigates selection to A1 and the grid takes
-    // focus. Deterministic where Ctrl+Home needs keyboard focus the fresh
-    // tab may not have. Ctrl+Home stays as a harmless fallback keystroke.
-    const _nameBoxJs = `var nb=document.querySelector('#t-name-box');if(nb){nb.focus();nb.value='A1';nb.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:13,which:13,bubbles:true}));nb.dispatchEvent(new KeyboardEvent('keyup',{key:'Enter',keyCode:13,which:13,bubbles:true}));'ok'}else{'none'}`;
+    // Grid anchor via the name box — JS focuses #t-name-box and fills 'A1';
+    // a REAL Enter keystroke (trusted CGEvent — Sheets ignores synthetic
+    // KeyboardEvents) commits the navigation. The anchor-verify reads the
+    // name box back before paste: on blur Sheets rewrites it to the ACTIVE
+    // cell, so 'A1' here means selection truly landed — a miss fails fast
+    // instead of splatting the TSV at a wrong cell.
+    const _nameBoxJs = `var nb=document.querySelector('#t-name-box');if(nb){nb.focus();nb.value='A1';nb.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:13,which:13,bubbles:true}));'ok'}else{'none'}`;
     setup.push({ jsEval: _nameBoxJs });
-    steps.push({ action: 'key', key: 'home', mods: ['ctrl'], settleMs: 400, why: 'grid-anchor' });
+    steps.push({ action: 'key', key: 'return', settleMs: 500, why: 'grid-anchor-commit' });
+    steps.push({ action: 'verify', check: 'A1', js: "document.querySelector('#t-name-box')?.value || ''", why: 'grid-anchor-verify' });
     steps.push({ action: 'paste', text: null, tsv: sheetSpec, why: 'tsv-grid' });
     // Exact expected range — 3 cols × (1 header + N data rows) pasted at A1
     // selects 'A1:C5' in the name box. JS oracle reads #t-name-box directly;

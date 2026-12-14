@@ -2109,6 +2109,18 @@ async function runStep(step, ctx) {
   ctx.lastEls = els;
   if (!els.length) return { ok: false, error: 'no elements detected' };
 
+  // Unresolved-template guard — a step text that is ENTIRELY {{tokens}} is a
+  // placeholder the planner/model never filled (observed: auto-loop invented
+  // {{name}}/{{email}}/{{resume_path}} and typed them into a live form; prior
+  // incidents typed {{BODY}}/{{PREV_OUTPUT}}). Typing it is corruption;
+  // failing feeds verify/recovery. Mixed prose like "Hello {{name}}" is left
+  // alone — could be legitimate template dictation.
+  if ((step.action === 'type' || step.action === 'paste')
+      && /^\s*(?:\{\{[^{}]{1,80}\}\}\s*)+$/.test(String(step.text || ''))) {
+    const tok = String(step.text).match(/\{\{[^{}]{1,80}\}\}/)[0];
+    return { ok: false, error: `unresolved template token ${tok} in step text — refusing to type placeholder` };
+  }
+
   // auth-wall detection — don't flail against a login screen
   const labels = els.map(e => String(e.label || '').toLowerCase()).join(' | ');
   if (/\b(sign in|log in|log in to|create (an )?account|enter (your )?password|choose an account)\b/.test(labels)
@@ -2158,8 +2170,18 @@ async function runStep(step, ctx) {
     const pv = await keyboardAgent({ key: 'v', mods: ['cmd'], sessionId });
     if (!pv.ok) return { ok: false, error: `paste: ${pv.error}` };
     await sleep(step.settleMs || 700);
-    // verify via a synthetic type step carrying the text tail
     const tail = String(step.text).replace(/\s+/g, ' ').trim();
+    // Multi-cell/grid content (tsv recipe, any tab- or newline-bearing
+    // payload) can't be tail-verified — the "tail" spans several cells, so a
+    // contiguous-text search false-fails on a perfect paste and the
+    // auto-fallback re-types the payload over good data (observed: groceries
+    // grid scrambled after a clean paste). verified:null + ok:true defers
+    // the honest judgment to the plan's own verify step (name-box oracle).
+    if (step.tsv || /\t|\n/.test(String(step.text))) {
+      return { ok: true, output: `pasted ${tail.length} chars (grid — verify step judges)`, pickPath: 'clipboard',
+        verified: null };
+    }
+    // verify via a synthetic type step carrying the text tail
     const v = await verifyStep(
       { ...step, action: 'type', text: tail.slice(-40) }, null, els,
       { display, windowOnly, sessionId });
@@ -2168,19 +2190,37 @@ async function runStep(step, ctx) {
       verified: v.verified, verifyReason: v.reason, evidence: v.evidence, delta: v.delta };
   }
 
-  // copy_page — NutJS-free 'scan_page': select-all + copy the focused page via
-  // keyboard.agent (CGEvent), then read the clipboard. Replaces app.agent's
-  // scan_page for page-content reads inside the physical-interaction model.
+  // copy_page — delegates to app.agent's actionScanPage: the same Cmd+A/Cmd+C
+  // mechanism but with the full safety chain — verifyAppFocused first, the
+  // overlay hidden during the copy (it steals focus/keystrokes — observed:
+  // "explain to me what's on this page" copied ~21 chars of UI text because
+  // the prompt's overlay still held focus), live-URL grab, copy cache,
+  // clipboard backup/restore, minChars verify-retry, and a getRecentOCR
+  // fallback for thin grabs. Bound extension sessions take the DOM-read lane
+  // automatically; unbound pages get the OS path.
   if (step.action === 'copy_page') {
-    await keyboardAgent({ key: 'a', mods: ['cmd'], sessionId }).catch(() => null);
-    await sleep(250);
-    await keyboardAgent({ key: 'c', mods: ['cmd'], sessionId }).catch(() => null);
-    await sleep(step.settleMs || 800);
-    const { spawnSync } = require('child_process');
-    const rd = spawnSync('pbpaste', [], { encoding: 'utf8', timeout: 5000 });
-    const text = String(rd.stdout || '');
-    if (!text.trim()) return { ok: false, error: 'copy_page: clipboard empty after Cmd+A/Cmd+C', pickPath: 'copy_page' };
-    return { ok: true, output: text, pickPath: 'copy_page', verified: true };
+    const { actionScanPage } = require('./app.agent.cjs');
+    const r = await actionScanPage({
+      appName: ctx.browserName || ctx.app || 'browser',
+      // screen-task sessionIds aren't extension ids — only forward ext-shaped
+      // ones; actionScanPage's own _extSessionFor call already runs with
+      // allowSole+allowRecent so an untargeted "this page" read binds the
+      // active tab's DOM lane when the extension IS connected.
+      sessionId: /^ext:/.test(String(sessionId || '')) ? sessionId : undefined,
+      captureHtml: step.captureHtml === true,
+      deselect: step.deselect !== false,
+      maxWaitMs: step.maxWaitMs,
+      ttlMs: step.ttlMs,
+      category: step.category,
+      signal: _ACT_SIGNAL,
+    }).catch(e => ({ ok: false, error: e.message }));
+    if (!r?.ok) {
+      return { ok: false, error: `copy_page: ${r?.error || 'scan failed'}`,
+        pickPath: 'copy_page', fatal: r?.fatal || undefined };
+    }
+    return { ok: true, output: r.content, url: r.url, chars: r.chars,
+      savedTo: r.savedTo, thin: r.thin || undefined, cached: r.cached || undefined,
+      pickPath: 'copy_page', verified: true };
   }
 
   // verify — final-state gate. Parses the screen and requires step.check
@@ -7052,9 +7092,24 @@ async function _screenActAgent(args = {}) {
       // the current screen and works forward, rather than replaying the
       // recipe from step 1 and crashing into the same wall. Remaining steps'
       // texts become the pending entities so completed typing isn't redone.
+      // Data-entry residue — a remaining recipe of paste/type/verify/key
+      // steps has no click targets; the click-hunt loop can't satisfy text
+      // payloads and raw-typing them corrupts state already written
+      // (observed: grid TSV re-typed over a good paste). Skip the fallback —
+      // the next steps verify honestly against live state.
+      const _dataEntryResidue = steps.slice(i).every(s =>
+        /^(paste|type|verify|key|shortcut|wait|js)$/.test(s.action));
+      if (_dataEntryResidue) {
+        logger.warn(`[screen.act] step ${i} failed — data-entry residue (${steps.length - i - 1} steps left) skips auto-loop; verify steps judge honestly`);
+        continue;
+      }
       if (autoFallbackStep !== i && autoFallbackCount < 4 && step.action !== 'auto') {
         autoFallbackStep = i; autoFallbackCount++;
-        const pending = steps.slice(i).map(s => (s.text != null ? String(s.text) : null)).filter(Boolean);
+        // Payload blobs (tsv, multi-line text) are data, not click/type
+        // targets — never seed them as pending entities.
+        const pending = steps.slice(i)
+          .map(s => (s.text != null ? String(s.text) : null))
+          .filter(t => t && t.length <= 120 && !/[\t\n]/.test(t));
         const fbCheck = [...steps].reverse().find(s => s.check != null)?.check;
         const seed = trace.filter(t => t.ok !== false)
           .map(t => `${t.action} ${String(t.match || t.element?.label || '').slice(0, 40)}`.trim()).slice(-8);
@@ -7391,4 +7446,4 @@ function screenDebugState(args = {}) {
   return { ok: true, runId: run.id, destination: run.ctx.destination, phase: run.ctx.phase, memory: dump };
 }
 
-module.exports = { screenActAgent, screenDebugStep, screenDebugState };
+module.exports = { screenActAgent, screenDebugStep, screenDebugState, _axObserve };
